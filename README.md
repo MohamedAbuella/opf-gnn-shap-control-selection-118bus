@@ -1,6 +1,6 @@
 # OPF Control-Variable Selection (GNN-SHAP) — IEEE 118-Bus System
 
-[!\[Live Dashboard Preview](https://img.shields.io/badge/📊\_Explore\_Interactive\_Dashboard-Click\_Here-blue?style=for-the-badge)](https://MohamedAbuella.github.io/opf-gnn-shap-control-selection-118bus/)
+[![Live Dashboard Preview](https://img.shields.io/badge/📊_Explore_Interactive_Dashboard-Click_Here-blue?style=for-the-badge)](https://MohamedAbuella.github.io/opf-gnn-shap-control-selection-118bus/)
 
 An Optimal Power Flow (OPF) problem involves numerous control variables (generator active powers and voltages, transformer taps, shunt VAR compensators), making optimization over the complete set computationally heavy. This repository adapts control-variable selection techniques to the **IEEE 118-bus transmission network** using **Graph Neural Networks (GNNs)** paired with **SHAP (GradientSHAP / Expected Gradients)**. A GNN surrogate captures the underlying physical grid topology to learn how controls drive voltage violations and generation costs, and Shapley values attribute outcomes to individual controls. The top-ranked controls are then fed into a standard OPF solver (SLSQP) and benchmarked against Tree-SHAP, sensitivity-based, random, and full control selections under multiple loading conditions.
 
