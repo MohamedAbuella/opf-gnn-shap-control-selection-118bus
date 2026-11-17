@@ -37,8 +37,7 @@ git clone \[https://github.com/MohamedAbuella/opf-gnn-shap-control-selection-118
 cd opf-gnn-shap-control-selection-118bus
 pip install pandapower numpy scipy scikit-learn torch torch-geometric shap
 python opf\_study.py
-
-…
+```
 
 This script executes the simulation pipeline and outputs `results.json` and `dashboard.html`. Rename `dashboard.html` to `index.html` to update the GitHub Pages deployment. Fixed random seeds ensure reproducibility, though minor numerical variations may occur across different PyTorch and library versions.
 
