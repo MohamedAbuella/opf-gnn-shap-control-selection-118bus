@@ -30,13 +30,13 @@ Every chart can be downloaded as a PNG or PDF and every table exported as a text
 
 View the dashboard: open `index.html` locally in any browser (requires internet connection for Chart.js and jsPDF scripts), or explore the [live dashboard](https://MohamedAbuella.github.io/opf-gnn-shap-control-selection-118bus/).
 
-Re-run the study pipeline locally:
+Re-run the simulation pipeline locally:
 
 ```bash
-git clone \[https://github.com/MohamedAbuella/opf-gnn-shap-control-selection-118bus.git](https://github.com/MohamedAbuella/opf-gnn-shap-control-selection-118bus.git)
+git clone https://github.com/MohamedAbuella/opf-gnn-shap-control-selection-118bus.git
 cd opf-gnn-shap-control-selection-118bus
 pip install pandapower numpy scipy scikit-learn torch torch-geometric shap
-python opf\_study.py
+python opf_study.py
 ```
 
 This script executes the simulation pipeline and outputs `results.json` and `dashboard.html`. Rename `dashboard.html` to `index.html` to update the GitHub Pages deployment. Fixed random seeds ensure reproducibility, though minor numerical variations may occur across different PyTorch and library versions.
