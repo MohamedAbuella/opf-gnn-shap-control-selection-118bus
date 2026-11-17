@@ -6,13 +6,13 @@ An Optimal Power Flow (OPF) problem involves numerous control variables (generat
 
 ## What is in this repository
 
-|File|Purpose|
-|-|-|
-|`index.html`|The dashboard (results embedded, opens in any browser)|
-|`opf\_study.py`|Full study: pandapower network, graph construction, sampling, GNN training, GNN-SHAP ranking, OPF solves, comparison runs, dashboard generation|
-|`diagnose\_gnn\_v1.py`|Diagnostic utility for GNN surrogate evaluation and training verification|
-|`dashboard\_template.html`|Dashboard template filled dynamically by `opf\_study.py`|
-|`results.json`|Raw results from the latest benchmark run|
+| File | Purpose |
+|---|---|
+| `index.html` | The dashboard (results embedded, opens in any browser) |
+| `opf_study.py` | Full study: pandapower network, graph construction, sampling, GNN training, GNN-SHAP ranking, OPF solves, comparison runs, dashboard generation |
+| `diagnose_gnn_v1.py` | Diagnostic utility for GNN surrogate evaluation and training verification |
+| `dashboard_template.html` | Dashboard template filled dynamically by `opf_study.py` |
+| `results.json` | Raw results from the latest benchmark run |
 
 ## Dashboard
 
