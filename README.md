@@ -67,11 +67,13 @@ This implementation extends classical sensitivity-based control selection framew
 
 ## Citation
 
-The preprint cited below serves as the foundational idea paper upon which this work is built and extended. If you build upon this GNN-SHAP framework or dataset, please cite the original methodology:
+If you use or build upon the **GNN-SHAP framework, simulation code, or benchmark results** presented in this repository, please cite the primary methodology and results paper for this work:
 
-M. Abuella and C. J. Hatziadoniu, "Selection of Most Effective Control Variables for  
-Solving Optimal Power Flow Using Sensitivity Analysis in Particle Swarm Algorithm,"  
-[arXiv:1601.04150](https://arxiv.org/abs/1601.04150), 2016.
+> M. Abuella, *"Graph Neural Network Surrogates and GNN-SHAP for Control-Variable Selection in Optimal Power Flow,"* GitHub Repository, [https://github.com/MohamedAbuella/opf-gnn-shap-control-selection-118bus](https://github.com/MohamedAbuella/opf-gnn-shap-control-selection-118bus), 2026.
+
+This work builds upon and extends the foundational concept of optimal control-variable selection for power system optimization. If you reference the **original core methodology** for effective control selection in OPF, please cite the base preprint:
+
+> M. Abuella and C. J. Hatziadoniu, "Selection of Most Effective Control Variables for Solving Optimal Power Flow Using Sensitivity Analysis in Particle Swarm Algorithm," [arXiv:1601.04150](https://arxiv.org/abs/1601.04150), 2016.
 
 ## License
 
