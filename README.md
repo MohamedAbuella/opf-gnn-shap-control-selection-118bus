@@ -41,75 +41,38 @@ python opf\_study.py
 
 This script executes the simulation pipeline and outputs `results.json` and `dashboard.html`. Rename `dashboard.html` to `index.html` to update the GitHub Pages deployment. Fixed random seeds ensure reproducibility, though minor numerical variations may occur across different PyTorch and library versions.
 
+## Methodology
 
+- **Network:** IEEE 118-bus system modeled via `pandapower.networks.case118()`.
+- **Control Variables (134 total):** Includes active power generation settings and topological tap-changing transformers/control elements.
+- **GNN Surrogate & SHAP Ranking:** Latin hypercube / Sobol samples across controls are evaluated via AC power flow. A Graph Neural Network (GNN) surrogate models the non-linear mapping from controls to network constraints and generation costs. GradientSHAP (Expected Gradients) attributes feature importance, capturing topological physics more effectively than standard tabular models.
+- **OPF Solver:** SLSQP minimizes total generation cost subject to bus voltage bounds (0.90–1.10 pu), branch thermal limits, and generator operational limits, with only the selected subset of controls allowed to vary.
+- **Compared Selections:** GNN-SHAP top-$k$, Tree-SHAP top-$k$, voltage sensitivity top-k, cost-augmented sensitivity top-$k$, random selections, and the complete control vector across multiple load scenarios.
 
-\## Methodology
+### Experiments
 
+1. **Top-$k$ Control Selection ($k = 12, 24, 36, 48$):** Evaluates subset performance against full-space optimization.
+2. **Augmented Control Groups ($k$ + Active Power):** Assesses performance when generator active powers are fixed or combined with topological controls.
+3. **Comparative Benchmarking:** Evaluates GNN-SHAP against traditional sensitivity analysis and Tree-SHAP under identical convergence constraints.
 
+## Notes and limitations
 
-\- \*\*Network:\*\* IEEE 118-bus system modeled via `pandapower.networks.case118()`.
+- SHAP explains the GNN surrogate model rather than the exact non-linear AC OPF directly; surrogate $R^2$ performance metrics are reported in the dashboard.
+- SLSQP solver iterations are capped (max 40 iterations), meaning larger or highly constrained sets may terminate prior to absolute convergence.
+- Global SHAP importances reflect broad sample ranges, whereas traditional sensitivity metrics are local to the initial operating point.
 
-\- \*\*Control Variables (134 total):\*\* Includes active power generation settings and topological tap-changing transformers/control elements.
-
-\- \*\*GNN Surrogate \& SHAP Ranking:\*\* Latin hypercube / Sobol samples across controls are evaluated via AC power flow. A Graph Neural Network (GNN) surrogate models the non-linear mapping from controls to network constraints and generation costs. GradientSHAP (Expected Gradients) attributes feature importance, capturing topological physics more effectively than standard tabular models.
-
-\- \*\*OPF Solver:\*\* SLSQP minimizes total generation cost subject to bus voltage bounds (0.90–1.10 pu), branch thermal limits, and generator operational limits, with only the selected subset of controls allowed to vary.
-
-\- \*\*Compared Selections:\*\* GNN-SHAP top-$k$, Tree-SHAP top-$k$, voltage sensitivity top-k, cost-augmented sensitivity top-$k$, random selections, and the complete control vector across multiple load scenarios.
-
-
-
-\### Experiments
-
-
-
-1\. \*\*Top-$k$ Control Selection ($k = 12, 24, 36, 48$):\*\* Evaluates subset performance against full-space optimization.
-
-2\. \*\*Augmented Control Groups ($k$ + Active Power):\*\* Assesses performance when generator active powers are fixed or combined with topological controls.
-
-3\. \*\*Comparative Benchmarking:\*\* Evaluates GNN-SHAP against traditional sensitivity analysis and Tree-SHAP under identical convergence constraints.
-
-
-
-\## Notes and limitations
-
-
-
-\- SHAP explains the GNN surrogate model rather than the exact non-linear AC OPF directly; surrogate $R^2$ performance metrics are reported in the dashboard.
-
-\- SLSQP solver iterations are capped (max 40 iterations), meaning larger or highly constrained sets may terminate prior to absolute convergence.
-
-\- Global SHAP importances reflect broad sample ranges, whereas traditional sensitivity metrics are local to the initial operating point.
-
-
-
-\## Relation to Previous Work
-
-
+## Relation to Previous Work
 
 This implementation extends classical sensitivity-based control selection frameworks by integrating Graph Neural Networks and GradientSHAP to explicitly model transmission grid topology and non-linear interactions across larger-scale networks (IEEE 118-bus) compared to smaller benchmark systems.
 
-
-
-\## Citation
-
-
+## Citation
 
 The preprint cited below serves as the foundational idea paper upon which this work is built and extended. If you build upon this GNN-SHAP framework or dataset, please cite the original methodology:
 
-
-
 M. Abuella and C. J. Hatziadoniu, "Selection of Most Effective Control Variables for  
-
 Solving Optimal Power Flow Using Sensitivity Analysis in Particle Swarm Algorithm,"  
+[arXiv:1601.04150](https://arxiv.org/abs/1601.04150), 2016.
 
-\[arXiv:1601.04150](https://arxiv.org/abs/1601.04150), 2016.
-
-
-
-\## License
-
-
+## License
 
 Released under the MIT License.
-
