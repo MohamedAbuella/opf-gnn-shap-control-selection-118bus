@@ -1,3 +1,5 @@
+### 2. Updated `opf_study.py`
+
 """GNN-SHAP selection of the most effective OPF control variables
 (IEEE 118-bus MATPOWER transmission network via pandapower).
 
@@ -24,6 +26,7 @@ Outputs:
 """
 import json
 import re
+import sys
 import time
 import pathlib
 import warnings
@@ -48,10 +51,36 @@ from sklearn.model_selection import train_test_split
 
 warnings.filterwarnings("ignore")
 
-SCALES = [1.0, 1.2]               # two demand levels for MATPOWER case118
-NS, MAXIT = 1024, 40              # Sobol samples (power of 2) / SLSQP max iterations
-KS = [12, 24, 36, 48]             # Experiment 1: top-k across all controls
-KS2 = [6, 12, 18, 24]             # Experiment 2: top-k voltage/reactive controls (+ all Pg)
+# ----------------------------------------------------------------------------
+# Run mode.  Default = FULL STUDY.
+#   python opf_study.py          -> full study (NS=1024, both load levels), writes results.json / dashboard.html / Output/
+#   python opf_study.py --quick  -> fast smoke test, writes results_test.json / dashboard_test.html / Output_test/
+# ----------------------------------------------------------------------------
+QUICK_TEST = "--quick" in sys.argv
+
+# Physics-aware GNN: gives the surrogate the quantities that actually determine the violation index
+#   * impedance-weighted adjacency (1/|z_pu| of lines and transformers) instead of a binary one
+#   * generator Q limits and P max as bus features
+#   * transformer tap ratio deviation, step size and impedance as transformer-edge features
+# Set False to reproduce the original physics-blind GNN.
+PHYSICS_AWARE = True
+# Quick test only (--quick): also train the original physics-blind GNN on the violation target and print both R2.
+AB_COMPARE = True
+
+GNN_HIDDEN, GNN_LAYERS = 48, 3
+if QUICK_TEST:
+    SCALES = [1.0]                 # add 1.2 here to test the second load level as well
+    NS, MAXIT = 256, 10            # Sobol samples (power of 2) / SLSQP max iterations
+    KS = [12, 24]                  # Experiment 1: top-k across all controls
+    KS2 = [6, 12]                  # Experiment 2: top-k voltage/reactive controls (+ all Pg)
+    GNN_EPOCHS = 120
+else:
+    SCALES = [1.0, 1.2]            # two demand levels for MATPOWER case118
+    NS, MAXIT = 1024, 40           # Sobol samples (power of 2) / SLSQP max iterations
+    KS = [12, 24, 36, 48]          # Experiment 1: top-k across all controls
+    KS2 = [6, 12, 18, 24]          # Experiment 2: top-k voltage/reactive controls (+ all Pg)
+    GNN_EPOCHS = 220
+OUT_SUFFIX = "_test" if QUICK_TEST else ""
 
 # Paper PDF figure display counts (kept compact <= 16 for clear journal page fit)
 PAPER_TOP_RANK = 16               # Controls shown in paper importance bar charts
@@ -409,40 +438,52 @@ def sensitivity(net, x0):
     return [int(net._lb[t]) + 1 for t in tg], M, b, cs
 
 
-def _build_grid_graph(net):
-    """Build physics-aware normalized grid adjacency (susceptance-weighted), static bus features (including Q-span), and control incidence."""
+def _edge_impedances(net):
+    """Series impedance magnitude |z| (per unit on the system base) of every in-service line and transformer."""
+    base = max(float(net.sn_mva), 1e-9)
+    ed = []
+    if len(net.line) > 0:
+        for r in net.line[net.line["in_service"].astype(bool)].itertuples():
+            vn = _safe_num(net.bus.at[int(r.from_bus), "vn_kv"], 110.0)
+            zb = max(vn ** 2 / base, 1e-9)
+            par = max(_safe_num(getattr(r, "parallel", 1), 1.0), 1.0)
+            z = np.hypot(_safe_num(r.r_ohm_per_km, 0.0), _safe_num(r.x_ohm_per_km, 0.0)) * _safe_num(r.length_km, 1.0) / par / zb
+            ed.append((int(r.from_bus), int(r.to_bus), max(float(z), 1e-6)))
+    if len(net.trafo) > 0:
+        for r in net.trafo[net.trafo["in_service"].astype(bool)].itertuples():
+            sn = max(_safe_num(r.sn_mva, base), 1e-6)
+            z = _safe_num(r.vk_percent, 10.0) / 100.0 * base / sn
+            ed.append((int(r.hv_bus), int(r.lv_bus), max(float(z), 1e-6)))
+    return ed
+
+
+def _build_grid_graph(net, physics=True):
+    """Build normalized grid adjacency, static bus features, and control-to-bus incidence matrices.
+
+    physics=False reproduces the original physics-blind graph (binary adjacency, 6 static bus features,
+    tap value normalised to [0, 1] only). physics=True adds impedance weights, generator Q/P limits and
+    transformer step/ratio/impedance features.
+    """
     n_bus = len(net.bus)
     n_ctrl = len(net._C)
 
-    edge_features = {}
-    if len(net.line) > 0:
-        for r in net.line[net.line["in_service"].astype(bool)].itertuples():
-            u, v = int(r.from_bus), int(r.to_bus)
-            length = max(float(r.length_km), 0.01)
-            r_ohm = float(r.r_ohm_per_km) * length
-            x_ohm = float(r.x_ohm_per_km) * length
-            z2 = r_ohm**2 + x_ohm**2 + 1e-6
-            g = r_ohm / z2
-            b = -x_ohm / z2
-            max_i = float(r.max_i_ka) if hasattr(r, "max_i_ka") and not np.isnan(r.max_i_ka) else 1.0
-            edge_features[(u, v)] = np.array([b, g, max_i], dtype=np.float32)
-            edge_features[(v, u)] = np.array([b, g, max_i], dtype=np.float32)
+    edges = _edge_impedances(net)
+    A = np.eye(n_bus, dtype=np.float64)
+    if physics:
+        w_raw = np.array([1.0 / e[2] for e in edges], dtype=np.float64)
+        w_med = max(float(np.median(w_raw)), 1e-12) if len(w_raw) else 1.0
+        for (u, v, z) in edges:
+            w = min((1.0 / z) / w_med, 10.0)      # relative admittance, capped to keep the scale sane
+            A[u, v] += w
+            A[v, u] += w
+    else:
+        for (u, v, _z) in edges:
+            A[u, v] = 1.0
+            A[v, u] = 1.0
 
-    A = np.zeros((n_bus, n_bus), dtype=np.float32)
-    for (u, v), feat in edge_features.items():
-        A[u, v] = abs(feat[0])
-
-    if len(net.trafo) > 0:
-        for r in net.trafo[net.trafo["in_service"].astype(bool)].itertuples():
-            u, v = int(r.hv_bus), int(r.lv_bus)
-            sn = float(r.sn_mva) if not np.isnan(r.sn_mva) else 100.0
-            A[u, v] = max(A[u, v], sn / 100.0)
-            A[v, u] = max(A[v, u], sn / 100.0)
-
-    np.fill_diagonal(A, 1.0)
     deg = np.sum(A, axis=1)
-    d_inv_sqrt = np.where(deg > 0, np.power(deg, -0.5), 0.0).astype(np.float32)
-    A_hat = (d_inv_sqrt[:, None] * A) * d_inv_sqrt[None, :]
+    d_inv_sqrt = np.where(deg > 0, np.power(deg, -0.5), 0.0)
+    A_hat = ((d_inv_sqrt[:, None] * A) * d_inv_sqrt[None, :]).astype(np.float32)
 
     p_bus = np.zeros(n_bus, dtype=np.float32)
     q_bus = np.zeros(n_bus, dtype=np.float32)
@@ -451,45 +492,50 @@ def _build_grid_graph(net):
             b = int(r.bus)
             p_bus[b] += float(r.p_mw)
             q_bus[b] += float(r.q_mvar)
+    p_bus /= max(float(np.max(np.abs(p_bus))), 1.0)
+    q_bus /= max(float(np.max(np.abs(q_bus))), 1.0)
 
-    q_span_bus = np.zeros(n_bus, dtype=np.float32)
+    is_gen = np.zeros(n_bus, dtype=np.float32)
+    q_min_b = np.zeros(n_bus, dtype=np.float64)
+    q_max_b = np.zeros(n_bus, dtype=np.float64)
+    p_max_b = np.zeros(n_bus, dtype=np.float64)
     if len(net.gen) > 0:
         for r in net.gen[net.gen["in_service"].astype(bool)].itertuples():
             b = int(r.bus)
-            q_min = float(r.min_q_mvar) if not np.isnan(r.min_q_mvar) else -100.0
-            q_max = float(r.max_q_mvar) if not np.isnan(r.max_q_mvar) else 100.0
-            q_span_bus[b] += max(0.0, q_max - q_min)
-
-    p_bus /= max(float(np.max(np.abs(p_bus))), 1.0)
-    q_bus /= max(float(np.max(np.abs(q_bus))), 1.0)
-    q_span_bus /= max(float(np.max(np.abs(q_span_bus))), 1.0)
-
-    is_gen = np.zeros(n_bus, dtype=np.float32)
-    if len(net.gen) > 0:
-        for r in net.gen[net.gen["in_service"].astype(bool)].itertuples():
-            is_gen[int(r.bus)] = 1.0
+            is_gen[b] = 1.0
+            q_min_b[b] += _safe_num(r.min_q_mvar, 0.0)
+            q_max_b[b] += _safe_num(r.max_q_mvar, 0.0)
+            p_max_b[b] += _safe_num(r.max_p_mw, 0.0)
     is_slack = np.zeros(n_bus, dtype=np.float32)
     if len(net.ext_grid) > 0:
         for r in net.ext_grid[net.ext_grid["in_service"].astype(bool)].itertuples():
-            is_slack[int(r.bus)] = 1.0
+            b = int(r.bus)
+            is_slack[b] = 1.0
+            q_min_b[b] += _safe_num(r.min_q_mvar, 0.0)
+            q_max_b[b] += _safe_num(r.max_q_mvar, 0.0)
+            p_max_b[b] += min(_safe_num(r.max_p_mw, 0.0), 1000.0)
 
-    bus_static = np.stack(
-        [
-            p_bus,
-            q_bus,
-            is_gen,
-            is_slack,
-            q_span_bus,
-            ((net._vmin - 1.0) / 0.1).astype(np.float32),
-            ((net._vmax - 1.0) / 0.1).astype(np.float32),
-        ],
-        axis=1,
-    )
+    cols = [
+        p_bus,
+        q_bus,
+        is_gen,
+        is_slack,
+        ((net._vmin - 1.0) / 0.1).astype(np.float32),
+        ((net._vmax - 1.0) / 0.1).astype(np.float32),
+    ]
+    if physics:
+        cols += [
+            np.clip(q_min_b / 300.0, -3.5, 3.5).astype(np.float32),
+            np.clip(q_max_b / 300.0, -3.5, 3.5).astype(np.float32),
+            np.clip(p_max_b / 300.0, 0.0, 3.5).astype(np.float32),
+        ]
+    bus_static = np.stack(cols, axis=1)
 
     M_P = np.zeros((n_ctrl, n_bus), dtype=np.float32)
     M_V = np.zeros((n_ctrl, n_bus), dtype=np.float32)
     M_Q = np.zeros((n_ctrl, n_bus), dtype=np.float32)
     T_idx, T_hv, T_lv = [], [], []
+    T_step, T_neu, T_z = [], [], []
 
     for j, (_, kind, ref, _, _, _) in enumerate(net._C):
         if kind == "P":
@@ -504,6 +550,10 @@ def _build_grid_graph(net):
             T_idx.append(j)
             T_hv.append(int(net.trafo.at[ref, "hv_bus"]))
             T_lv.append(int(net.trafo.at[ref, "lv_bus"]))
+            T_step.append(_safe_num(net.trafo.at[ref, "tap_step_percent"], 1.25))
+            T_neu.append(_safe_num(net.trafo.at[ref, "tap_neutral"], 0.0))
+            sn = max(_safe_num(net.trafo.at[ref, "sn_mva"], float(net.sn_mva)), 1e-6)
+            T_z.append(_safe_num(net.trafo.at[ref, "vk_percent"], 10.0) / 100.0 * float(net.sn_mva) / sn)
 
     M_T_hv = np.zeros((len(T_idx), n_bus), dtype=np.float32)
     M_T_lv = np.zeros((len(T_idx), n_bus), dtype=np.float32)
@@ -513,7 +563,9 @@ def _build_grid_graph(net):
 
     lo = np.array([c[3] for c in net._C], dtype=np.float32)
     hi = np.array([c[4] for c in net._C], dtype=np.float32)
+    t_static = np.stack([np.array(T_step) / 6.5, np.array(T_z) / 0.03], axis=1).astype(np.float32) if T_idx else np.zeros((0, 2), np.float32)
     return dict(
+        physics=bool(physics),
         A_hat=A_hat,
         bus_static=bus_static,
         M_P=M_P,
@@ -522,6 +574,9 @@ def _build_grid_graph(net):
         T_idx=np.array(T_idx, dtype=np.int64),
         M_T_hv=M_T_hv,
         M_T_lv=M_T_lv,
+        T_step=np.array(T_step, dtype=np.float32),
+        T_neu=np.array(T_neu, dtype=np.float32),
+        t_static=t_static,
         lo=lo,
         hi=hi,
     )
@@ -532,6 +587,7 @@ class OPFGraphSurrogate(nn.Module):
 
     def __init__(self, gdata, hidden_dim=48, n_layers=3, y_mu=0.0, y_sd=1.0):
         super().__init__()
+        self.physics = bool(gdata.get("physics", False))
         self.register_buffer("A_hat", torch.tensor(gdata["A_hat"], dtype=torch.float32))
         self.register_buffer("bus_static", torch.tensor(gdata["bus_static"], dtype=torch.float32))
         self.register_buffer("M_P", torch.tensor(gdata["M_P"], dtype=torch.float32))
@@ -544,8 +600,14 @@ class OPFGraphSurrogate(nn.Module):
         self.register_buffer("span", torch.tensor(np.maximum(gdata["hi"] - gdata["lo"], 1e-6), dtype=torch.float32))
         self.register_buffer("y_mu", torch.tensor(float(y_mu), dtype=torch.float32))
         self.register_buffer("y_sd", torch.tensor(float(y_sd), dtype=torch.float32))
+        if self.physics:
+            self.register_buffer("T_step", torch.tensor(gdata["T_step"], dtype=torch.float32))
+            self.register_buffer("T_neu", torch.tensor(gdata["T_neu"], dtype=torch.float32))
+            self.register_buffer("t_static", torch.tensor(gdata["t_static"], dtype=torch.float32))
+        # extra per-transformer inputs: [normalised tap, physical ratio deviation, step size, impedance]
+        n_tap_feat = 1 + ((1 + gdata["t_static"].shape[1]) if self.physics else 0)
 
-        in_dim = gdata["bus_static"].shape[1] + 4  # static(7) + [p, p^2, v, q]
+        in_dim = gdata["bus_static"].shape[1] + 4  # static(6, or 9 if physics-aware) + [p, p^2, v, q]
         self.node_in = nn.Linear(in_dim, hidden_dim)
         self.in_norm = nn.LayerNorm(hidden_dim)
 
@@ -558,7 +620,7 @@ class OPFGraphSurrogate(nn.Module):
             self.edge_mlps = nn.ModuleList(
                 [
                     nn.Sequential(
-                        nn.Linear(2 * hidden_dim + 1, hidden_dim),
+                        nn.Linear(2 * hidden_dim + n_tap_feat, hidden_dim),
                         nn.SiLU(),
                         nn.Linear(hidden_dim, hidden_dim),
                     )
@@ -591,6 +653,11 @@ class OPFGraphSurrogate(nn.Module):
         H = F.silu(self.in_norm(self.node_in(H0)))
 
         t_u = u[:, self.T_idx].unsqueeze(-1) if self.has_trafo else None
+        if self.has_trafo and self.physics:
+            # physical tap ratio deviation (step % x steps from neutral, scaled), step size and impedance:
+            # these set how hard a tap move hits the voltages, which the [0,1]-normalised value erases.
+            dev = ((x[:, self.T_idx] - self.T_neu) * self.T_step / 100.0 / 0.25).unsqueeze(-1)
+            t_u = torch.cat([t_u, dev, self.t_static.unsqueeze(0).expand(x.shape[0], -1, -1)], dim=-1)
         for ell in range(len(self.self_lins)):
             H_prop = torch.einsum("ij,bjd->bid", self.A_hat, H)
             upd = self.self_lins[ell](H) + self.prop_lins[ell](H_prop)
@@ -610,15 +677,16 @@ class OPFGraphSurrogate(nn.Module):
         return self.forward_norm(x) * self.y_sd + self.y_mu
 
 
-def _train_gnn(gdata, Xa, ya, seed=0, epochs=150, batch_size=32):
+def _train_gnn(gdata, Xa, ya, seed=0, epochs=None, batch_size=64):
+    epochs = GNN_EPOCHS if epochs is None else epochs
     torch.manual_seed(seed)
     np.random.seed(seed)
     y_mu = float(np.mean(ya))
     y_sd = max(float(np.std(ya)), 1e-6)
     ya_norm = ((ya - y_mu) / y_sd).astype(np.float32)
 
-    model = OPFGraphSurrogate(gdata, hidden_dim=48, n_layers=3, y_mu=y_mu, y_sd=y_sd)
-    opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-3)
+    model = OPFGraphSurrogate(gdata, hidden_dim=GNN_HIDDEN, n_layers=GNN_LAYERS, y_mu=y_mu, y_sd=y_sd)
+    opt = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
 
     Xa_t = torch.tensor(Xa, dtype=torch.float32)
@@ -635,7 +703,7 @@ def _train_gnn(gdata, Xa, ya, seed=0, epochs=150, batch_size=32):
             pred_norm = model.forward_norm(Xa_t[b_idx])
             loss = F.mse_loss(pred_norm, ya_t[b_idx])
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             opt.step()
         sched.step()
 
@@ -647,9 +715,10 @@ def shap_analysis(net, X, Y, names):
     """Graph Neural Network surrogate per outcome + GNN-SHAP (GradientSHAP); exports all controls for dashboard."""
     lo = np.array([c[3] for c in net._C], float)
     hi = np.array([c[4] for c in net._C], float)
-    gdata = _build_grid_graph(net)
+    gdata = _build_grid_graph(net, physics=PHYSICS_AWARE)
     targets = {"viol": np.log1p(100.0 * Y[:, 0]), "cost": Y[:, 1]}
     sv, r2, share = {}, {}, {}
+    r2_baseline = None
 
     X_all_t = torch.tensor(X, dtype=torch.float32)
     for t, y in targets.items():
@@ -658,6 +727,14 @@ def shap_analysis(net, X, Y, names):
         with torch.no_grad():
             pred_b = model(torch.tensor(Xb, dtype=torch.float32)).squeeze(-1).numpy()
         r2[t] = round(float(r2_score(yb, pred_b)), 3)
+        if QUICK_TEST and AB_COMPARE and PHYSICS_AWARE and t == "viol":
+            # A/B on the identical split: the original physics-blind GNN on the violation target
+            g_base = _build_grid_graph(net, physics=False)
+            m_base = _train_gnn(g_base, Xa, ya, seed=0)
+            with torch.no_grad():
+                pb = m_base(torch.tensor(Xb, dtype=torch.float32)).squeeze(-1).numpy()
+            r2_baseline = round(float(r2_score(yb, pb)), 3)
+            print(f"   [A/B] violation R2: physics-aware = {r2[t]}  vs  physics-blind baseline = {r2_baseline}", flush=True)
 
         bg_idx = np.random.default_rng(0).choice(len(Xa), min(64, len(Xa)), replace=False)
         X_bg_t = torch.tensor(Xa[bg_idx], dtype=torch.float32)
@@ -692,6 +769,7 @@ def shap_analysis(net, X, Y, names):
                 "comb": np.round(comb, 2).tolist(),
             },
             r2=r2,
+            **({"r2_baseline": {"viol": r2_baseline}} if r2_baseline is not None else {}),
             bees=bees,
         ),
         comb,
@@ -1176,11 +1254,17 @@ def write_paper_draft(out, out_dir):
         ),
         r"",
         (
-            f"Two topology-aware GNN surrogates ($3$ message-passing layers, hidden dimension $48$) are trained on an 80/20 split over the "
+            f"Two topology-aware GNN surrogates ({meta.get('gnn_layers', 3)} message-passing layers, hidden dimension {meta.get('gnn_hidden', 48)}) are trained on an 80/20 split over the "
             f"{meta['n_buses']}-bus network graph to predict $\\log(1 + 100\\,v_{{\\text{{idx}}}})$ and $C(u)$, respectively, with generalization "
             f"tracked via hold-out $R^2$. Each GNN maps generator active powers, voltage setpoints, and shunt compensations onto bus node features "
             f"and injects transformer tap settings onto their corresponding branch edges. "
-            f"GNN-SHAP (computed via GradientSHAP / Expected Gradients \\cite{{lundberg2017unified,erion2021improving}}) estimates per-sample "
+            + (
+                "The surrogate is physics-aware: message passing uses an impedance-weighted adjacency ($w_{ij}\\propto 1/|z_{ij}|$ for lines and transformers), "
+                "bus features include generator reactive-power limits and active-power capacity, and each transformer edge receives its physical tap-ratio deviation, "
+                "step size and impedance, since these quantities determine how strongly each control moves the voltage and reactive-power violations. "
+                if meta.get("physics_aware") else ""
+            )
+            + f"GNN-SHAP (computed via GradientSHAP / Expected Gradients \\cite{{lundberg2017unified,erion2021improving}}) estimates per-sample "
             f"Shapley attributions $\\phi_j^{{(i)}}$ for all {meta['n_controls']} controls; mean absolute GNN-SHAP shares are averaged equally across "
             f"the violation and cost surrogates to form the combined GNN-SHAP ranking."
         ),
@@ -1449,14 +1533,22 @@ def _inject_data(html_txt, json_str):
 
 def main():
     here = pathlib.Path(__file__).parent
-    out_dir = here / "Output"
+    out_dir = here / f"Output{OUT_SUFFIX}"
     out_dir.mkdir(exist_ok=True)
+    if QUICK_TEST:
+        print(f"*** QUICK TEST: NS={NS}, scales={SCALES}, MAXIT={MAXIT}, KS={KS}, KS2={KS2}, GNN epochs={GNN_EPOCHS}, "
+              f"physics-aware={PHYSICS_AWARE}. Run without '--quick' for the full study. ***", flush=True)
 
     net0 = build(SCALES[0])
     out = dict(
         meta=dict(
             case="IEEE 118-bus system (MATPOWER case118 via pandapower)",
-            surrogate="Graph Neural Network (GNN)",
+            surrogate=("Physics-aware Graph Neural Network (GNN)" if PHYSICS_AWARE else "Graph Neural Network (GNN)"),
+            physics_aware=bool(PHYSICS_AWARE),
+            test_mode=bool(QUICK_TEST),
+            gnn_layers=GNN_LAYERS,
+            gnn_hidden=GNN_HIDDEN,
+            gnn_epochs=GNN_EPOCHS,
             explainer="GNN-SHAP (GradientSHAP / Expected Gradients)",
             samples=NS,
             maxit=MAXIT,
@@ -1490,20 +1582,10 @@ def main():
                     x0[j] = float(np.clip(net.gen.at[c[2][0], "vm_pu"], c[3], c[4]))
             _, bs0 = evaluate(net, x0)
 
-        delta = 0.10
-        lo = np.zeros(n, dtype=float)
-        hi = np.zeros(n, dtype=float)
-        for j, c in enumerate(C):
-            c_lo, c_hi = c[3], c[4]
-            lo[j] = max(c_lo, x0[j] * (1.0 - delta))
-            hi[j] = min(c_hi, x0[j] * (1.0 + delta))
-            if lo[j] > hi[j]:
-                lo[j], hi[j] = c_lo, c_hi
-
-        sobol_pts = lo + qmc.Sobol(n, seed=42).random(NS) * (hi - lo)
+        lo = np.array([c[3] for c in C], float)
+        hi = np.array([c[4] for c in C], float)
+        sobol_pts = lo + qmc.Sobol(n, seed=1).random(NS) * (hi - lo)
         rows = []
-        if bs0["vm"] is not None:
-            rows.append((x0.copy(), bs0))
         for x in sobol_pts:
             _, b = evaluate(net, x)
             if b["vm"] is not None:
@@ -1533,7 +1615,9 @@ def main():
         n_t = sum(1 for c in C if c[1] == "T")
         n_q = sum(1 for c in C if c[1] == "Q")
 
-        print(f"load x{sc}: {len(X)} converged samples, n_ctrl={n}, GNN R2={sh['r2']}, GNN-SHAP top5={[names[j] for j in rs[:5]]}", flush=True)
+        print(f"load x{sc}: {len(X)} converged samples, n_ctrl={n}, GNN R2={sh['r2']}"
+              + (f" (physics-blind baseline viol R2={sh['r2_baseline']['viol']})" if sh.get("r2_baseline") else "")
+              + f", GNN-SHAP top5={[names[j] for j in rs[:5]]}", flush=True)
 
         def go(idx, lab, kind, k, exp):
             r, vm = solve(net, x0, idx, lab, kind, k, cost_scale)
@@ -1598,18 +1682,18 @@ def main():
         )
 
     json_str = json.dumps(out)
-    (here / "results.json").write_text(json_str, encoding="utf-8")
+    (here / f"results{OUT_SUFFIX}.json").write_text(json_str, encoding="utf-8")
 
     tpl = here / "dashboard_template.html"
-    dash = here / "dashboard.html"
+    dash = here / f"dashboard{OUT_SUFFIX}.html"
     if tpl.exists():
         dash.write_text(_inject_data(tpl.read_text(encoding="utf-8"), json_str), encoding="utf-8")
-    elif dash.exists():
-        dash.write_text(_inject_data(dash.read_text(encoding="utf-8"), json_str), encoding="utf-8")
+    elif (here / "dashboard.html").exists():
+        dash.write_text(_inject_data((here / "dashboard.html").read_text(encoding="utf-8"), json_str), encoding="utf-8")
 
     export_figures_and_tables(out, out_dir)
     write_paper_draft(out, out_dir)
-    print(f"Done -> results.json, dashboard.html, and {out_dir}/ (PDFs, TXTs, paper_draft.tex)")
+    print(f"Done -> results{OUT_SUFFIX}.json, dashboard{OUT_SUFFIX}.html, and {out_dir}/ (PDFs, TXTs, paper_draft.tex)")
 
 
 if __name__ == "__main__":
