@@ -80,7 +80,7 @@ This work builds upon and extends the foundational concept of optimal control-va
 Released under the MIT License.
 
 ---
-### ⚡ XAI & Graph Learning for Optimal Power Flow (Research Suite)
+### XAI & Graph Learning for Optimal Power Flow (Research Suite)
 Explore the companion repositories in this research series:
 - [1. Classical Sensitivity + PSO (IEEE 30-Bus)](https://github.com/MohamedAbuella/opf-control-variable-selection)
 - [2. Tree-SHAP Control Selection (IEEE 30-Bus)](https://github.com/MohamedAbuella/opf-shap-control-selection)
