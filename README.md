@@ -47,12 +47,12 @@ This script executes the simulation pipeline and outputs `results.json` and `das
 - **Control Variables (134 total):** Includes active power generation settings and topological tap-changing transformers/control elements.
 - **GNN Surrogate & SHAP Ranking:** Latin hypercube / Sobol samples across controls are evaluated via AC power flow. A Graph Neural Network (GNN) surrogate models the non-linear mapping from controls to network constraints and generation costs. GradientSHAP (Expected Gradients) attributes feature importance, capturing topological physics more effectively than standard tabular models.
 - **OPF Solver:** SLSQP minimizes total generation cost subject to bus voltage bounds (0.90–1.10 pu), branch thermal limits, and generator operational limits, with only the selected subset of controls allowed to vary.
-- **Compared Selections:** GNN-SHAP top-$k$, Tree-SHAP top-$k$, voltage sensitivity top-$k$, cost-augmented sensitivity top-$k$, random selections, and the complete control vector across multiple load scenarios.
+- **Compared Selections:** GNN-SHAP top-*k*, Tree-SHAP top-*k*, voltage sensitivity top-*k*, cost-augmented sensitivity top-*k*, random selections, and the complete control vector across multiple load scenarios.
 
 ### Experiments
 
-1. **Top-$k$ Control Selection ($k = 12, 24, 36, 48$):** Evaluates subset performance against full-space optimization.
-2. **Augmented Control Groups ($k$ + Active Power):** Assesses performance when generator active powers are fixed or combined with topological controls.
+1. **Top-*k* Control Selection (*k* = 12, 24, 36, 48):** Evaluates subset performance against full-space optimization.
+2. **Augmented Control Groups (*k* + Active Power):** Assesses performance when generator active powers are fixed or combined with topological controls.
 3. **Comparative Benchmarking:** Evaluates GNN-SHAP against traditional sensitivity analysis and Tree-SHAP under identical convergence constraints.
 
 ## Notes and limitations
