@@ -53,7 +53,7 @@ warnings.filterwarnings("ignore")
 
 # ----------------------------------------------------------------------------
 # Run mode.  Default = FULL STUDY.
-#   python opf_study.py          -> full study (NS=1024, both load levels), writes results.json / dashboard.html / Output/
+#   python opf_study.py          -> full study (NS=2048, both load levels), writes results.json / dashboard.html / Output/
 #   python opf_study.py --quick  -> fast smoke test, writes results_test.json / dashboard_test.html / Output_test/
 # ----------------------------------------------------------------------------
 QUICK_TEST = "--quick" in sys.argv
@@ -68,17 +68,27 @@ PHYSICS_AWARE = True
 AB_COMPARE = True
 
 GNN_HIDDEN, GNN_LAYERS = 48, 3
+# --- Optional GNN refinements (see notes in the README of this change) -------------------------------
+GNN_EXTRA_STATIC = True        # bus voltage level (kV) and line-charging reactive power as static bus features
+GNN_AUX_NODE = True            # node-level auxiliary supervision: per-bus voltage violation + per-generator Q-limit violation
+GNN_AUX_WEIGHT = 0.5           # weight of the auxiliary node loss relative to the graph-level loss
+GNN_TAP_END_FEATURES = True    # tap ratio deviation also injected as node features on both end buses of each transformer
+GNN_ENSEMBLE = 1               # number of GNNs (different seeds) whose |GradientSHAP| is averaged; 1 = single model (3 is available but not yet validated)
+GNN_SEED = 0   # seed of the train/test split, GNN initialisation and GradientSHAP sampling (dense_sweep.py varies it)
 if QUICK_TEST:
     SCALES = [1.0]                 # add 1.2 here to test the second load level as well
     NS, MAXIT = 256, 10            # Sobol samples (power of 2) / SLSQP max iterations
     KS = [12, 24]                  # Experiment 1: top-k across all controls
     KS2 = [6, 12]                  # Experiment 2: top-k voltage/reactive controls (+ all Pg)
     GNN_EPOCHS = 120
+    GNN_ENSEMBLE = 1               # quick test: single model
 else:
     SCALES = [1.0, 1.2]            # two demand levels for MATPOWER case118
-    NS, MAXIT = 1024, 40           # Sobol samples (power of 2) / SLSQP max iterations
+    NS, MAXIT = 2048, 40           # Sobol samples (power of 2) / SLSQP max iterations
     KS = [12, 24, 36, 48]          # Experiment 1: top-k across all controls
-    KS2 = [6, 12, 18, 24]          # Experiment 2: top-k voltage/reactive controls (+ all Pg)
+    # KS2 = [6, 12, 18, 24]          # Experiment 2: top-k voltage/reactive controls (+ all Pg)
+    KS2 = [6, 12, 18, 24, 36, 48]  # Experiment 2: top-k voltage/reactive controls (+ all Pg)
+
     GNN_EPOCHS = 220
 OUT_SUFFIX = "_test" if QUICK_TEST else ""
 
@@ -412,7 +422,12 @@ def evaluate(net, x):
     ]
     vidx = float(dv.sum() + ov.sum() + 0.01 * (dq / q_scale).sum() + 0.01 * (dp / p_scale).sum())
     pen = 1e6 * (dv ** 2).sum() + 2e4 * dv.sum() + 1e3 * (ov ** 2).sum() + 2e3 * ov.sum()
-    return float(cost + pen), dict(cost=float(cost), vio=vio, vm=vm, g=g, vidx=vidx)
+    # node-level violation components (used only as auxiliary training targets of the GNN):
+    #   channel 0 = bus-voltage violation (pu) on every bus, channel 1 = generator Q-limit violation (scaled) on its bus
+    aux = np.zeros((2, len(vm)), dtype=np.float32)
+    aux[0, mb] = dv
+    np.add.at(aux[1], net.gen["bus"].to_numpy(dtype=int)[net._in_gen_pos], dq / q_scale)
+    return float(cost + pen), dict(cost=float(cost), vio=vio, vm=vm, g=g, vidx=vidx, aux=aux)
 
 
 def sensitivity(net, x0):
@@ -529,6 +544,19 @@ def _build_grid_graph(net, physics=True):
             np.clip(q_max_b / 300.0, -3.5, 3.5).astype(np.float32),
             np.clip(p_max_b / 300.0, 0.0, 3.5).astype(np.float32),
         ]
+        if GNN_EXTRA_STATIC:
+            # nominal voltage level and line-charging reactive power injected at each bus (half per line end):
+            # both shape the reactive-power balance that drives generator Q-limit violations.
+            vn = net.bus["vn_kv"].to_numpy(dtype=float)
+            qc = np.zeros(n_bus, dtype=np.float64)
+            omega = 2.0 * np.pi * _safe_num(getattr(net, "f_hz", 50.0), 50.0)
+            if len(net.line) > 0:
+                for r in net.line[net.line["in_service"].astype(bool)].itertuples():
+                    cap = _safe_num(r.c_nf_per_km, 0.0) * 1e-9 * _safe_num(r.length_km, 1.0) * max(_safe_num(getattr(r, "parallel", 1), 1.0), 1.0)
+                    q_line = omega * cap * (vn[int(r.from_bus)] * 1e3) ** 2 / 1e6   # Mvar
+                    qc[int(r.from_bus)] += 0.5 * q_line
+                    qc[int(r.to_bus)] += 0.5 * q_line
+            cols += [(vn / max(float(vn.max()), 1.0)).astype(np.float32), np.clip(qc / 100.0, 0.0, 3.5).astype(np.float32)]
     bus_static = np.stack(cols, axis=1)
 
     M_P = np.zeros((n_ctrl, n_bus), dtype=np.float32)
@@ -607,7 +635,8 @@ class OPFGraphSurrogate(nn.Module):
         # extra per-transformer inputs: [normalised tap, physical ratio deviation, step size, impedance]
         n_tap_feat = 1 + ((1 + gdata["t_static"].shape[1]) if self.physics else 0)
 
-        in_dim = gdata["bus_static"].shape[1] + 4  # static(6, or 9 if physics-aware) + [p, p^2, v, q]
+        self.tap_end = bool(self.physics and GNN_TAP_END_FEATURES and len(gdata["T_idx"]) > 0)
+        in_dim = gdata["bus_static"].shape[1] + 4 + (2 if self.tap_end else 0)  # static + [p, p^2, v, q] (+ tap ratio at hv/lv end bus)
         self.node_in = nn.Linear(in_dim, hidden_dim)
         self.in_norm = nn.LayerNorm(hidden_dim)
 
@@ -639,17 +668,21 @@ class OPFGraphSurrogate(nn.Module):
             nn.SiLU(),
             nn.Linear(hidden_dim, 1),
         )
+        # auxiliary node head (training only): per-bus voltage violation and per-generator Q violation
+        self.aux_head = nn.Sequential(nn.Linear(hidden_dim, hidden_dim // 2), nn.SiLU(), nn.Linear(hidden_dim // 2, 2))
 
-    def forward_norm(self, x):
+    def _encode(self, x):
         u = (x - self.lo) / self.span
         p_b = torch.matmul(u, self.M_P)
         v_b = torch.matmul(u, self.M_V)
         q_b = torch.matmul(u, self.M_Q)
         static_b = self.bus_static.unsqueeze(0).expand(x.shape[0], -1, -1)
-        H0 = torch.cat(
-            [static_b, p_b.unsqueeze(-1), (p_b * p_b).unsqueeze(-1), v_b.unsqueeze(-1), q_b.unsqueeze(-1)],
-            dim=-1,
-        )
+        feats = [static_b, p_b.unsqueeze(-1), (p_b * p_b).unsqueeze(-1), v_b.unsqueeze(-1), q_b.unsqueeze(-1)]
+        if self.tap_end:
+            # physical tap-ratio deviation of every transformer, placed on its hv-side and lv-side bus
+            dev_t = (x[:, self.T_idx] - self.T_neu) * self.T_step / 100.0 / 0.25
+            feats += [torch.matmul(dev_t, self.M_T_hv).unsqueeze(-1), torch.matmul(dev_t, self.M_T_lv).unsqueeze(-1)]
+        H0 = torch.cat(feats, dim=-1)
         H = F.silu(self.in_norm(self.node_in(H0)))
 
         t_u = u[:, self.T_idx].unsqueeze(-1) if self.has_trafo else None
@@ -669,15 +702,26 @@ class OPFGraphSurrogate(nn.Module):
                 upd = upd + self.edge_lins[ell](H_edge)
             H = H + F.silu(self.layer_norms[ell](upd))
 
+        return H
+
+    def _readout(self, H):
         node_sum = self.node_out(H).sum(dim=1)
         node_mean = H.mean(dim=1)
         return self.head(torch.cat([node_sum, node_mean], dim=-1))
+
+    def forward_norm(self, x):
+        return self._readout(self._encode(x))
+
+    def forward_both(self, x):
+        """Normalised graph-level output and node-level auxiliary output (B, 2, n_bus)."""
+        H = self._encode(x)
+        return self._readout(H), self.aux_head(H).transpose(1, 2)
 
     def forward(self, x):
         return self.forward_norm(x) * self.y_sd + self.y_mu
 
 
-def _train_gnn(gdata, Xa, ya, seed=0, epochs=None, batch_size=64):
+def _train_gnn(gdata, Xa, ya, seed=0, epochs=None, batch_size=64, Za=None):
     epochs = GNN_EPOCHS if epochs is None else epochs
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -693,6 +737,11 @@ def _train_gnn(gdata, Xa, ya, seed=0, epochs=None, batch_size=64):
     ya_t = torch.tensor(ya_norm[:, None], dtype=torch.float32)
     n_train = len(Xa)
     rng = np.random.default_rng(seed)
+    use_aux = bool(GNN_AUX_NODE and gdata.get("physics", False) and Za is not None)
+    if use_aux:
+        z_mu = Za.mean(axis=(0, 2), keepdims=True)
+        z_sd = np.maximum(Za.std(axis=(0, 2), keepdims=True), 1e-6)
+        Za_t = torch.tensor(((Za - z_mu) / z_sd).astype(np.float32))
 
     model.train()
     for _ in range(epochs):
@@ -700,8 +749,12 @@ def _train_gnn(gdata, Xa, ya, seed=0, epochs=None, batch_size=64):
         for i in range(0, n_train, batch_size):
             b_idx = perm[i:i + batch_size]
             opt.zero_grad()
-            pred_norm = model.forward_norm(Xa_t[b_idx])
-            loss = F.mse_loss(pred_norm, ya_t[b_idx])
+            if use_aux:
+                pred_norm, aux_pred = model.forward_both(Xa_t[b_idx])
+                loss = F.mse_loss(pred_norm, ya_t[b_idx]) + GNN_AUX_WEIGHT * F.mse_loss(aux_pred, Za_t[b_idx])
+            else:
+                pred_norm = model.forward_norm(Xa_t[b_idx])
+                loss = F.mse_loss(pred_norm, ya_t[b_idx])
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             opt.step()
@@ -711,7 +764,7 @@ def _train_gnn(gdata, Xa, ya, seed=0, epochs=None, batch_size=64):
     return model
 
 
-def shap_analysis(net, X, Y, names):
+def shap_analysis(net, X, Y, names, Z=None):
     """Graph Neural Network surrogate per outcome + GNN-SHAP (GradientSHAP); exports all controls for dashboard."""
     lo = np.array([c[3] for c in net._C], float)
     hi = np.array([c[4] for c in net._C], float)
@@ -722,33 +775,37 @@ def shap_analysis(net, X, Y, names):
 
     X_all_t = torch.tensor(X, dtype=torch.float32)
     for t, y in targets.items():
-        Xa, Xb, ya, yb = train_test_split(X, y, test_size=0.2, random_state=0)
-        model = _train_gnn(gdata, Xa, ya, seed=0)
-        with torch.no_grad():
-            pred_b = model(torch.tensor(Xb, dtype=torch.float32)).squeeze(-1).numpy()
-        r2[t] = round(float(r2_score(yb, pred_b)), 3)
-        if QUICK_TEST and AB_COMPARE and PHYSICS_AWARE and t == "viol":
-            # A/B on the identical split: the original physics-blind GNN on the violation target
-            g_base = _build_grid_graph(net, physics=False)
-            m_base = _train_gnn(g_base, Xa, ya, seed=0)
-            with torch.no_grad():
-                pb = m_base(torch.tensor(Xb, dtype=torch.float32)).squeeze(-1).numpy()
-            r2_baseline = round(float(r2_score(yb, pb)), 3)
-            print(f"   [A/B] violation R2: physics-aware = {r2[t]}  vs  physics-blind baseline = {r2_baseline}", flush=True)
-
+        ia, ib = train_test_split(np.arange(len(X)), test_size=0.2, random_state=GNN_SEED)
+        Xa, Xb, ya, yb = X[ia], X[ib], y[ia], y[ib]
+        Za = Z[ia] if (Z is not None and t == "viol") else None
         bg_idx = np.random.default_rng(0).choice(len(Xa), min(64, len(Xa)), replace=False)
         X_bg_t = torch.tensor(Xa[bg_idx], dtype=torch.float32)
-        explainer = shap.GradientExplainer(model, X_bg_t, batch_size=64, local_smoothing=0)
-        sv_raw = explainer.shap_values(X_all_t, nsamples=64, rseed=0)
-        if isinstance(sv_raw, list):
-            sv_arr = np.asarray(sv_raw[0], dtype=float)
-        else:
-            sv_arr = np.asarray(sv_raw, dtype=float)
-        if sv_arr.ndim == 3 and sv_arr.shape[-1] == 1:
-            sv_arr = sv_arr[:, :, 0]
-        sv[t] = sv_arr
+        n_ens = max(int(GNN_ENSEMBLE), 1)
+        preds_b, sv_sum, abs_means = [], None, []
+        for m_i in range(n_ens):
+            model = _train_gnn(gdata, Xa, ya, seed=GNN_SEED + m_i, Za=Za)
+            with torch.no_grad():
+                preds_b.append(model(torch.tensor(Xb, dtype=torch.float32)).squeeze(-1).numpy())
+            if QUICK_TEST and AB_COMPARE and PHYSICS_AWARE and t == "viol" and m_i == 0:
+                # A/B on the identical split: the original physics-blind GNN on the violation target
+                g_base = _build_grid_graph(net, physics=False)
+                m_base = _train_gnn(g_base, Xa, ya, seed=GNN_SEED)
+                with torch.no_grad():
+                    pb = m_base(torch.tensor(Xb, dtype=torch.float32)).squeeze(-1).numpy()
+                r2_baseline = round(float(r2_score(yb, pb)), 3)
+            explainer = shap.GradientExplainer(model, X_bg_t, batch_size=64, local_smoothing=0)
+            sv_raw = explainer.shap_values(X_all_t, nsamples=64, rseed=GNN_SEED + m_i)
+            sv_arr = np.asarray(sv_raw[0] if isinstance(sv_raw, list) else sv_raw, dtype=float)
+            if sv_arr.ndim == 3 and sv_arr.shape[-1] == 1:
+                sv_arr = sv_arr[:, :, 0]
+            sv_sum = sv_arr if sv_sum is None else sv_sum + sv_arr
+            abs_means.append(np.abs(sv_arr).mean(0))
+        r2[t] = round(float(r2_score(yb, np.mean(preds_b, axis=0))), 3)
+        if r2_baseline is not None and t == "viol":
+            print(f"   [A/B] violation R2: physics-aware = {r2[t]}  vs  physics-blind baseline = {r2_baseline}", flush=True)
+        sv[t] = sv_sum / n_ens                       # signed SHAP averaged over the ensemble (beeswarm)
 
-        a = np.abs(sv[t]).mean(0)
+        a = np.mean(abs_means, axis=0)               # mean |SHAP| averaged over the ensemble (importance share)
         a_sum = max(float(a.sum()), 1e-12)
         share[t] = a / a_sum * 100.0
 
@@ -822,6 +879,8 @@ def solve(net, x0, idx, label, kind, k, cost_scale):
             evals=len(cache),
             sec=round(time.time() - t0, 1),
             trace=trace,
+            status=int(res.status),   # SLSQP exit mode: 0 converged, 9 iteration limit reached, others = line-search/other stops
+            nit=int(res.nit),
         ),
         b["vm"],
     )
@@ -1544,6 +1603,10 @@ def main():
         meta=dict(
             case="IEEE 118-bus system (MATPOWER case118 via pandapower)",
             surrogate=("Physics-aware Graph Neural Network (GNN)" if PHYSICS_AWARE else "Graph Neural Network (GNN)"),
+            gnn_ensemble=int(GNN_ENSEMBLE),
+            gnn_extra_static=bool(GNN_EXTRA_STATIC and PHYSICS_AWARE),
+            gnn_aux_node=bool(GNN_AUX_NODE and PHYSICS_AWARE),
+            gnn_tap_end_features=bool(GNN_TAP_END_FEATURES and PHYSICS_AWARE),
             physics_aware=bool(PHYSICS_AWARE),
             test_mode=bool(QUICK_TEST),
             gnn_layers=GNN_LAYERS,
@@ -1593,8 +1656,9 @@ def main():
 
         X = np.array([r[0] for r in rows])
         Y = np.array([[r[1]["vidx"], r[1]["cost"]] for r in rows])
+        Zaux = np.array([r[1]["aux"] for r in rows], dtype=np.float32)   # (N, 2, n_bus) node-level violation components
 
-        sh, comb = shap_analysis(net, X, Y, names)
+        sh, comb = shap_analysis(net, X, Y, names, Zaux)
         _, M, b0, cs = sensitivity(net, x0)
         sens = np.abs(M).sum(0)
         if float(sens.sum()) <= 1e-12:
